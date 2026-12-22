@@ -24,13 +24,13 @@ public final class DeveloperSocket {
 
     public func invalidate() {
         if descriptor >= 0 {
-            close(descriptor)
+            loom_developer_socket_close(descriptor)
             descriptor = -1
         }
     }
 
     deinit {
-        if descriptor >= 0 { close(descriptor) }
+        if descriptor >= 0 { loom_developer_socket_close(descriptor) }
     }
 }
 
@@ -50,6 +50,14 @@ public enum DeveloperEndpoint {
                 support = URL(fileURLWithPath: xdg, isDirectory: true)
             } else {
                 support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share", isDirectory: true)
+            }
+            #elseif os(Windows)
+            if let local = ProcessInfo.processInfo.environment["LOCALAPPDATA"], !local.isEmpty {
+                support = URL(fileURLWithPath: local, isDirectory: true)
+            } else if let roaming = ProcessInfo.processInfo.environment["APPDATA"], !roaming.isEmpty {
+                support = URL(fileURLWithPath: roaming, isDirectory: true)
+            } else {
+                support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("AppData/Local", isDirectory: true)
             }
             #else
             throw DeveloperBridgeError("unavailable", "The app support folder is unavailable.")
@@ -74,14 +82,14 @@ enum DeveloperIO {
         loom_developer_socket_same_user(fd)
     }
 
-    private static func ready(_ fd: Int32, _ events: Int16, until: TimeInterval) throws {
-        var item = pollfd(fd: fd, events: events, revents: 0)
+    private static func ready(_ fd: Int32, forWrite: Bool, until: TimeInterval) throws {
         while true {
             let remaining = until - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { break }
-            let status = poll(&item, 1, Int32(ceil(remaining * 1000)))
+            let waitMs = Int32(min(Double(Int32.max), max(1, ceil(remaining * 1000))))
+            let status = loom_developer_socket_poll(fd, forWrite, waitMs)
             if status > 0 { return }
-            if status == 0 || errno != EINTR { break }
+            break
         }
         throw DeveloperBridgeError("timeout", "The bridge timed out.")
     }
@@ -91,9 +99,10 @@ enum DeveloperIO {
         var frame = DeveloperFrame()
         var buffer = [UInt8](repeating: 0, count: 32768)
         while true {
-            try ready(fd, Int16(POLLIN), until: until)
-            let count = read(fd, &buffer, buffer.count)
-            if count < 0 && [EINTR, EAGAIN].contains(errno) { continue }
+            try ready(fd, forWrite: false, until: until)
+            var wouldBlock = false
+            let count = loom_developer_socket_read(fd, &buffer, buffer.count, &wouldBlock)
+            if count < 0 && wouldBlock { continue }
             guard count > 0 else { throw DeveloperBridgeError("invalid_frame", "Connection closed before the newline.") }
             if let line = try frame.append(Data(buffer.prefix(count))) { return line }
         }
@@ -103,10 +112,11 @@ enum DeveloperIO {
         var offset = data.startIndex
         let until = ProcessInfo.processInfo.systemUptime + 10
         while offset < data.endIndex {
-            if socket { try ready(fd, Int16(POLLOUT), until: until) }
+            if socket { try ready(fd, forWrite: true, until: until) }
             let bytes = Array(data[offset..<min(offset + 32768, data.endIndex)])
-            let count = loom_developer_socket_write(fd, bytes, bytes.count, socket)
-            if count < 0 && [EINTR, EAGAIN].contains(errno) { continue }
+            var wouldBlock = false
+            let count = loom_developer_socket_write(fd, bytes, bytes.count, socket, &wouldBlock)
+            if count < 0 && wouldBlock { continue }
             guard count > 0 else { throw unavailable }
             offset += count
         }
@@ -118,9 +128,8 @@ public enum DeveloperConnection {
         let bytes = try JSONEncoder().encode(request)
         guard bytes.count <= DeveloperWire.frameLimit else { throw DeveloperBridgeError("too_large", "Frame exceeds 8 MiB.") }
         for url in endpoints {
-            var info = stat()
-            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid(),
-                  info.st_mode & 0o777 == 0o600, let connection = DeveloperSocket(path: url.path, listening: false) else { continue }
+            guard url.path.withCString({ loom_developer_socket_is_socket($0) }),
+                  let connection = DeveloperSocket(path: url.path, listening: false) else { continue }
             return try withExtendedLifetime(connection) {
                 let fd = connection.descriptor
                 guard DeveloperIO.sameUser(fd) else { throw DeveloperIO.unavailable }
@@ -150,8 +159,14 @@ public final class DeveloperListener {
 
     private let folder: DeveloperDirectory
     private var socket: DeveloperSocket?
+    #if os(Windows)
+    private let lock: Int
+    private let stateLock = NSLock()
+    private var accepting = false
+    #else
     private let lock: Int32
     private var source: DispatchSourceRead?
+    #endif
     private var peers = Set<Int32>()
     private var active = false
     private let url: URL
@@ -160,34 +175,83 @@ public final class DeveloperListener {
 
     public init(url: URL, handle: @escaping Handler) throws {
         folder = try DeveloperDirectory.privateFolder(url.deletingLastPathComponent())
+        #if os(Windows)
+        lock = folder.url.appendingPathComponent(".lock").path.withCString { loom_win_lock_open($0, true) }
+        guard lock != -1 else { throw DeveloperIO.unavailable }
+        #else
         lock = openat(folder.fd, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard lock >= 0 else { throw DeveloperIO.unavailable }
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { close(lock); throw DeveloperIO.unavailable }
+        #endif
         self.handle = handle
-        var info = stat()
         self.url = url
-        if lstat(url.path, &info) == 0 {
+
+        let endpointExists: Bool
+        #if os(Windows)
+        var winInfo = LoomWinFileInfo()
+        var notFound = false
+        endpointExists = url.path.withCString { loom_win_stat_path($0, &winInfo, &notFound) } || !notFound
+        #else
+        var info = stat()
+        endpointExists = lstat(url.path, &info) == 0
+        #endif
+        if endpointExists {
             guard let previous = try? folder.read(".socket-id", limit: 128),
                   Self.unlinkSocket(url, identity: String(decoding: previous, as: UTF8.self)) else {
-                close(lock)
+                Self.closeLock(lock)
                 throw DeveloperIO.unavailable
             }
         }
         guard let server = DeveloperSocket(path: url.path, listening: true),
-              lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK else { close(lock); throw DeveloperIO.unavailable }
-        identity = Self.identity(info)
+              let socketID = Self.socketIdentity(url) else {
+            Self.closeLock(lock)
+            throw DeveloperIO.unavailable
+        }
+        identity = socketID
         socket = server
+        #if os(Windows)
+        do {
+            try folder.write(".socket-id", bytes: Data(identity.utf8), preservePermissions: false)
+            try DeveloperIO.configure(server.descriptor)
+            guard url.path.withCString({ loom_developer_socket_restrict_permissions($0) }), server.listen() else { throw DeveloperIO.unavailable }
+        } catch {
+            server.invalidate()
+            _ = Self.unlinkSocket(url, identity: identity)
+            Self.closeLock(lock)
+            throw error
+        }
+        active = true
+        stateLock.lock()
+        accepting = true
+        stateLock.unlock()
+        let serverFD = server.descriptor
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while true {
+                guard let self, self.isAccepting() else { return }
+                let ready = loom_developer_socket_poll(serverFD, false, 50)
+                if ready < 0 { return }
+                if ready == 0 { continue }
+                while self.isAccepting() {
+                    let fd = loom_developer_socket_accept(serverFD)
+                    guard fd >= 0 else { break }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.handleAccepted(fd)
+                    }
+                }
+            }
+        }
+        #else
         let monitor: Int32
         do {
             try folder.write(".socket-id", bytes: Data(identity.utf8), preservePermissions: false)
             try DeveloperIO.configure(server.descriptor)
-            guard chmod(url.path, 0o600) == 0, server.listen() else { throw DeveloperIO.unavailable }
+            guard url.path.withCString({ loom_developer_socket_restrict_permissions($0) }), server.listen() else { throw DeveloperIO.unavailable }
             monitor = fcntl(server.descriptor, F_DUPFD_CLOEXEC, 0)
             guard monitor >= 0 else { throw DeveloperIO.unavailable }
         } catch {
             server.invalidate()
             _ = Self.unlinkSocket(url, identity: identity)
-            close(lock)
+            Self.closeLock(lock)
             throw error
         }
         active = true
@@ -196,28 +260,56 @@ public final class DeveloperListener {
         self.source = source
         source.setEventHandler { [weak self] in self?.acceptPeer() }
         source.resume()
+        #endif
     }
 
-    private static func identity(_ info: stat) -> String {
-        "\(info.st_dev):\(info.st_ino)"
+    #if os(Windows)
+    private static func closeLock(_ lock: Int) {
+        loom_win_lock_close(lock)
+    }
+
+    private func isAccepting() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return accepting
+    }
+    #else
+    private static func closeLock(_ lock: Int32) {
+        close(lock)
+    }
+    #endif
+
+    private static func socketIdentity(_ url: URL) -> String? {
+        var buffer = [CChar](repeating: 0, count: 64)
+        guard url.path.withCString({ loom_developer_socket_identity($0, &buffer, buffer.count) }) else { return nil }
+        return String(cString: buffer)
     }
 
     private static func unlinkSocket(_ url: URL, identity: String) -> Bool {
-        var info = stat()
-        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFSOCK && info.st_uid == geteuid()
-            && Self.identity(info) == identity && unlink(url.path) == 0
+        url.path.withCString { cPath in
+            identity.withCString { cId in
+                loom_developer_socket_unlink(cPath, cId)
+            }
+        }
     }
 
     private static let busy = Array((try? DeveloperWire.encode(DeveloperWire.failure(id: nil, DeveloperBridgeError("busy", "The bridge is busy.")))) ?? Data())
 
+    #if !os(Windows)
     private func acceptPeer() {
         guard active, let server = socket else { return }
-        let fd = accept(server.descriptor, nil, nil)
+        let fd = loom_developer_socket_accept(server.descriptor)
         guard fd >= 0 else { return }
-        guard DeveloperIO.sameUser(fd), (try? DeveloperIO.configure(fd)) != nil else { close(fd); return }
+        handleAccepted(fd)
+    }
+    #endif
+
+    private func handleAccepted(_ fd: Int32) {
+        guard active else { loom_developer_socket_close(fd); return }
+        guard DeveloperIO.sameUser(fd), (try? DeveloperIO.configure(fd)) != nil else { loom_developer_socket_close(fd); return }
         guard peers.count < 4 else {
-            _ = loom_developer_socket_write(fd, Self.busy, Self.busy.count, true)
-            close(fd)
+            _ = loom_developer_socket_write(fd, Self.busy, Self.busy.count, true, nil)
+            loom_developer_socket_close(fd)
             return
         }
         peers.insert(fd)
@@ -248,19 +340,26 @@ public final class DeveloperListener {
     }
 
     private func finish(_ fd: Int32) {
-        if peers.remove(fd) != nil { close(fd) }
+        if peers.remove(fd) != nil { loom_developer_socket_close(fd) }
     }
 
     public func stop() {
         guard active else { return }
         active = false
-        peers.forEach { _ = shutdown($0, Int32(SHUT_RDWR)) }
+        #if os(Windows)
+        stateLock.lock()
+        accepting = false
+        stateLock.unlock()
+        #endif
+        peers.forEach { loom_developer_socket_shutdown($0) }
+        #if !os(Windows)
         source?.cancel()
         source = nil
+        #endif
         socket?.invalidate()
         _ = Self.unlinkSocket(url, identity: identity)
         try? folder.remove(".socket-id")
-        close(lock)
+        Self.closeLock(lock)
         socket = nil
     }
 

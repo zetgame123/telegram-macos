@@ -103,7 +103,7 @@ public final class DeveloperMCP {
     }
 
     private static func isJSONBool(_ value: Any) -> Bool {
-        #if canImport(CoreFoundation) && !os(Linux)
+        #if canImport(Darwin)
         if let number = value as? NSNumber {
             return CFGetTypeID(number) == CFBooleanGetTypeID()
         }
@@ -163,12 +163,20 @@ public final class DeveloperMCP {
     public func serve(input: FileHandle, output: FileHandle) {
         var line = Data()
         var oversized = false
+        #if !os(Windows)
         var buffer = [UInt8](repeating: 0, count: 32768)
+        #endif
         while true {
+            let data: Data
+            #if os(Windows)
+            data = input.availableData
+            guard !data.isEmpty else { return }
+            #else
             let received = read(input.fileDescriptor, &buffer, buffer.count)
             if received < 0 && errno == EINTR { continue }
             guard received > 0 else { return }
-            let data = Data(buffer.prefix(received))
+            data = Data(buffer.prefix(received))
+            #endif
             for chunk in data.split(separator: 10, omittingEmptySubsequences: false).enumerated() {
                 if chunk.offset > 0 {
                     if let response = respond(oversized ? Data() : line),

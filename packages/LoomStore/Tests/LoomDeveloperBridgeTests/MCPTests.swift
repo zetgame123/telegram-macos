@@ -233,7 +233,11 @@ final class MCPTests: XCTestCase {
         input.fileHandleForWriting.write(Data(requests.utf8)); input.fileHandleForWriting.closeFile()
         wait(for: [done, replies], timeout: 5)
         XCTAssertEqual(h.calls, ["pair", "list_projects"]); XCTAssertEqual(h.pairs.tools.first?.name, "Test MCP")
+        #if !os(Windows)
         var attributes = stat(); XCTAssertEqual(lstat(h.cli.appendingPathComponent("token").path, &attributes), 0)
         XCTAssertEqual(attributes.st_mode & 0o777, 0o600)
+        #else
+        XCTAssertTrue(FileManager.default.fileExists(atPath: h.cli.appendingPathComponent("token").path))
+        #endif
     }
 }

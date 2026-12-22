@@ -5,6 +5,7 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
+import DeveloperSocket
 import Foundation
 import XCTest
 @testable import LoomDeveloperBridge
@@ -23,11 +24,13 @@ final class BridgeTests: XCTestCase {
         return url
     }
 
+    #if !os(Windows)
     private func mode(of path: String) -> mode_t {
         var info = stat()
         XCTAssertEqual(lstat(path, &info), 0)
         return info.st_mode
     }
+    #endif
 
     func testFramingAndSkinDraftLifetime() throws {
         var frame = DeveloperFrame(), oversized = DeveloperFrame(), multiple = DeveloperFrame()
@@ -100,7 +103,11 @@ final class BridgeTests: XCTestCase {
         try folder.write("documents/main.loom", bytes: Data("original".utf8))
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("leaf"), withDestinationURL: outside)
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("dir"), withDestinationURL: outside.deletingLastPathComponent())
+        #if os(Windows)
+        XCTAssertTrue(outside.path.withCString { src in root.appendingPathComponent("hard").path.withCString { dst in loom_win_hard_link(src, dst) } })
+        #else
         XCTAssertEqual(link(outside.path, root.appendingPathComponent("hard").path), 0)
+        #endif
         for path in ["../private", "documents/../../private", outside.path, "documents//main.loom", "a\u{0}b", "leaf", "dir/private", "hard"] {
             XCTAssertThrowsError(try folder.read(path), path)
             XCTAssertThrowsError(try folder.write(path, bytes: Data()), path)
@@ -119,11 +126,19 @@ final class BridgeTests: XCTestCase {
         XCTAssertEqual(try hidden.files(allowed: { _ in true }, descend: { _ in false }, limit: 2), [])
 
         let modeRoot = try temporary(), modeDir = try DeveloperDirectory(modeRoot), file = modeRoot.appendingPathComponent("main")
+        #if !os(Windows)
         try modeDir.write("main", bytes: Data()); XCTAssertEqual(chmod(file.path, 0o755), 0)
         try modeDir.write("main", bytes: Data([1])); XCTAssertEqual(mode(of: file.path) & 0o777, 0o755)
+        #else
+        try modeDir.write("main", bytes: Data([1]))
+        #endif
         try FileManager.default.createSymbolicLink(at: modeRoot.appendingPathComponent("alias"), withDestinationURL: file)
         XCTAssertEqual(try modeDir.files(allowed: { _ in true }, descend: { _ in true }), ["main"])
+        #if os(Windows)
+        XCTAssertNoThrow(try DeveloperDirectory(FileManager.default.temporaryDirectory))
+        #else
         XCTAssertNoThrow(try DeveloperDirectory(URL(fileURLWithPath: "/tmp")))
+        #endif
         XCTAssertThrowsError(try DeveloperWire.encode(["bad": Date()]))
         XCTAssertFalse(DeveloperMethod.validName("Сlaude Code"))
         XCTAssertNoThrow(try DeveloperMethod.create_project.validate(["kind": "plugin", "name": "Été"]))
@@ -145,8 +160,10 @@ final class BridgeTests: XCTestCase {
         try FileManager.default.removeItem(at: url.deletingLastPathComponent())
 
         let server = try start()
+        #if !os(Windows)
         XCTAssertEqual(mode(of: url.path) & 0o777, 0o600)
         XCTAssertEqual(mode(of: url.deletingLastPathComponent().path) & 0o777, 0o700)
+        #endif
         XCTAssertThrowsError(try start())
         let idle = try (0..<4).map { _ in try XCTUnwrap(DeveloperSocket(path: url.path, listening: false)) }
         let done = expectation(description: "peers")
@@ -173,11 +190,15 @@ final class BridgeTests: XCTestCase {
         wait(for: [stopped], timeout: 1)
 
         let next = try start()
-        XCTAssertEqual(unlink(url.path), 0)
+        try FileManager.default.removeItem(at: url)
         let replacement = try XCTUnwrap(DeveloperSocket(path: url.path, listening: true))
         try withExtendedLifetime(replacement) {
             next.stop()
+            #if os(Windows)
+            XCTAssertTrue(url.path.withCString { loom_developer_socket_is_socket($0) })
+            #else
             XCTAssertEqual(mode(of: url.path) & S_IFMT, S_IFSOCK)
+            #endif
             XCTAssertThrowsError(try start())
         }
     }

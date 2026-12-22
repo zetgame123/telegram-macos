@@ -54,7 +54,12 @@ let package = Package(
             path: "Tests/LoomUpdatesTests"),
         .target(
             name: "DeveloperSocket",
-            path: "Sources/DeveloperSocket"),
+            path: "Sources/DeveloperSocket",
+            linkerSettings: [
+                .linkedLibrary("Ws2_32", .when(platforms: [.windows])),
+                .linkedLibrary("Bcrypt", .when(platforms: [.windows])),
+                .linkedLibrary("Advapi32", .when(platforms: [.windows])),
+            ]),
         .target(
             name: "LoomDeveloperBridge",
             dependencies: ["DeveloperSocket"],
@@ -65,7 +70,7 @@ let package = Package(
             path: "Sources/LoomDeveloperClient", resources: [.copy("Tools.json"), .copy("Fields.json"), .copy("Commands.json")]),
         .testTarget(
             name: "LoomDeveloperBridgeTests",
-            dependencies: ["LoomDeveloperBridge", "LoomDeveloperClient"],
+            dependencies: ["DeveloperSocket", "LoomDeveloperBridge", "LoomDeveloperClient"],
             path: "Tests/LoomDeveloperBridgeTests"),
     ]
 )
